@@ -11,6 +11,7 @@ struct Station: Codable, Identifiable, Hashable {
     let favicon: String?
     let tags: String?
     let state: String?
+    let countrycode: String?
     let codec: String?
     let bitrate: Int?
     var id: String { stationuuid }
@@ -18,7 +19,9 @@ struct Station: Codable, Identifiable, Hashable {
     var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     var subtitle: String {
         var parts: [String] = []
-        if let s = state, !s.isEmpty { parts.append(s) }
+        var place = flag(countrycode)
+        if let s = state, !s.isEmpty { place += place.isEmpty ? s : " " + s }
+        if !place.isEmpty { parts.append(place) }
         if let t = tags, !t.isEmpty {
             parts.append(t.split(separator: ",").prefix(2).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", "))
         }
@@ -26,10 +29,52 @@ struct Station: Codable, Identifiable, Hashable {
     }
 }
 
+func flag(_ code: String?) -> String {
+    guard let code, code.count == 2 else { return "" }
+    return code.uppercased().unicodeScalars
+        .compactMap { UnicodeScalar(127397 + $0.value) }.map(String.init).joined()
+}
+
+struct Country: Codable, Hashable {
+    let name: String          // nome em inglês, usado pela API
+    let iso_3166_1: String
+    let stationcount: Int
+    var ptName: String { Locale(identifier: "pt_BR").localizedString(forRegionCode: iso_3166_1) ?? name }
+}
+
+struct Region: Codable, Hashable {
+    let name: String
+    let stationcount: Int
+}
+
 // MARK: - API (radio-browser.info, diretório aberto de rádios)
 
 enum RadioAPI {
     static let base = "https://de1.api.radio-browser.info/json"
+
+    static func get<T: Decodable>(_ path: String, _ query: [String: String] = [:]) async throws -> T {
+        var c = URLComponents(string: base)!
+        c.path += path
+        if !query.isEmpty { c.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        var req = URLRequest(url: c.url!)
+        req.setValue("RadioBar/1.0", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func countries() async throws -> [Country] {
+        let list: [Country] = try await get("/countries")
+        return list.filter { $0.stationcount >= 3 && $0.iso_3166_1.count == 2 }
+            .sorted { $0.ptName.localizedCompare($1.ptName) == .orderedAscending }
+    }
+
+    static func regions(of country: Country) async throws -> [Region] {
+        let list: [Region] = try await get("/states/\(country.name)/")
+        var seen = Set<String>()
+        return list.filter { $0.stationcount >= 2 && !$0.name.isEmpty && seen.insert($0.name.lowercased()).inserted }
+            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+    }
 
     static func fetch(_ path: String, _ query: [String: String]) async throws -> [Station] {
         var c = URLComponents(string: base + path)!
@@ -43,18 +88,18 @@ enum RadioAPI {
         return list.filter { !$0.url_resolved.isEmpty && seen.insert($0.cleanName.lowercased()).inserted }
     }
 
-    static func top(state: String?, tag: String?) async throws -> [Station] {
-        var q = ["countrycode": "BR", "order": "clickcount", "reverse": "true",
-                 "limit": "120", "hidebroken": "true"]
+    static func top(country: String, state: String?, tag: String?) async throws -> [Station] {
+        var q = ["order": "clickcount", "reverse": "true", "limit": "150", "hidebroken": "true"]
+        if !country.isEmpty { q["countrycode"] = country }
         if let state, !state.isEmpty { q["state"] = state }
         if let tag, !tag.isEmpty { q["tag"] = tag }
         return try await fetch("/stations/search", q)
     }
 
-    static func search(_ text: String, brazilOnly: Bool) async throws -> [Station] {
+    static func search(_ text: String, country: String) async throws -> [Station] {
         var q = ["name": text, "order": "clickcount", "reverse": "true",
                  "limit": "100", "hidebroken": "true"]
-        if brazilOnly { q["countrycode"] = "BR" }
+        if !country.isEmpty { q["countrycode"] = country }
         return try await fetch("/stations/search", q)
     }
 
@@ -164,14 +209,12 @@ final class Player: NSObject, ObservableObject, AVPlayerItemMetadataOutputPushDe
 
 // MARK: - Views
 
-let brStates = ["", "Acre", "Alagoas", "Amapá", "Amazonas", "Bahia", "Ceará", "Distrito Federal",
-                "Espírito Santo", "Goiás", "Maranhão", "Mato Grosso", "Mato Grosso do Sul", "Minas Gerais",
-                "Pará", "Paraíba", "Paraná", "Pernambuco", "Piauí", "Rio de Janeiro", "Rio Grande do Norte",
-                "Rio Grande do Sul", "Rondônia", "Roraima", "Santa Catarina", "São Paulo", "Sergipe", "Tocantins"]
 let genres: [(String, String)] = [("", "Todos os gêneros"), ("sertanejo", "Sertanejo"), ("pop", "Pop"),
     ("rock", "Rock"), ("news", "Notícias"), ("sports", "Esportes"), ("gospel", "Gospel"),
     ("mpb", "MPB"), ("samba", "Samba / Pagode"), ("funk", "Funk"), ("jazz", "Jazz"),
-    ("classical", "Clássica"), ("electronic", "Eletrônica"), ("80s", "Anos 80"), ("talk", "Talk")]
+    ("classical", "Clássica"), ("electronic", "Eletrônica"), ("80s", "Anos 80"), ("talk", "Talk"),
+    ("hip hop", "Hip hop"), ("reggae", "Reggae"), ("latin", "Latina"), ("country", "Country"),
+    ("oldies", "Antigas"), ("chillout", "Chillout / Lounge")]
 
 enum Tab: String, CaseIterable { case explorar = "Explorar", favoritas = "Favoritas", recentes = "Recentes" }
 
@@ -180,9 +223,11 @@ struct ContentView: View {
     @State private var tab: Tab = .explorar
     @State private var stations: [Station] = []
     @State private var query = ""
+    @AppStorage("country") private var country = "BR"   // "" = mundo todo
     @State private var state = ""
     @State private var genre = ""
-    @State private var worldwide = false
+    @State private var countries: [Country] = []
+    @State private var regions: [Region] = []
     @State private var loading = false
     @State private var loadError: String?
     @State private var retry = 0
@@ -208,7 +253,15 @@ struct ContentView: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
         }
         .frame(width: 360, height: 560)
-        .task(id: "\(query)|\(state)|\(genre)|\(worldwide)|\(retry)") {
+        .task { countries = (try? await RadioAPI.countries()) ?? [] }
+        .task(id: "\(country)|\(countries.count)") {
+            regions = []
+            if let c = countries.first(where: { $0.iso_3166_1 == country }) {
+                regions = (try? await RadioAPI.regions(of: c)) ?? []
+            }
+        }
+        .onChange(of: country) { state = "" }
+        .task(id: "\(query)|\(country)|\(state)|\(genre)|\(retry)") {
             // Espera o usuário parar de digitar antes de buscar
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(400)) }
             guard !Task.isCancelled else { return }
@@ -229,20 +282,32 @@ struct ContentView: View {
                 }
             }
             .padding(7).background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+            Picker("", selection: $country) {
+                Text("🌍 Mundo todo").tag("")
+                if let br = countries.first(where: { $0.iso_3166_1 == "BR" }) {
+                    Text("\(flag("BR")) \(br.ptName)").tag("BR")
+                }
+                Divider()
+                ForEach(countries.filter { $0.iso_3166_1 != "BR" }, id: \.iso_3166_1) { c in
+                    Text("\(flag(c.iso_3166_1)) \(c.ptName)").tag(c.iso_3166_1)
+                }
+                if !country.isEmpty && !countries.contains(where: { $0.iso_3166_1 == country }) {
+                    Text("\(flag(country)) \(country)").tag(country)   // enquanto a lista carrega
+                }
+            }
+            .labelsHidden()
             HStack {
                 Picker("", selection: $state) {
-                    ForEach(brStates, id: \.self) { Text($0.isEmpty ? "Todo o Brasil" : $0).tag($0) }
-                }.labelsHidden()
+                    Text(country.isEmpty ? "Todas as regiões" : "Todo o país").tag("")
+                    ForEach(regions, id: \.name) { Text($0.name).tag($0.name) }
+                }
+                .labelsHidden()
+                .disabled(country.isEmpty || regions.isEmpty)
                 Picker("", selection: $genre) {
                     ForEach(genres, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden()
             }
             .disabled(!query.isEmpty)
-            if !query.isEmpty {
-                Toggle("Buscar no mundo todo", isOn: $worldwide)
-                    .toggleStyle(.checkbox).font(.caption)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
         }
         .padding(.horizontal, 10).padding(.bottom, 8)
     }
@@ -284,8 +349,8 @@ struct ContentView: View {
         do {
             let q = query.trimmingCharacters(in: .whitespaces)
             let result = q.isEmpty
-                ? try await RadioAPI.top(state: state, tag: genre)
-                : try await RadioAPI.search(q, brazilOnly: !worldwide)
+                ? try await RadioAPI.top(country: country, state: state, tag: genre)
+                : try await RadioAPI.search(q, country: country)
             // Descarta resposta atrasada de uma busca que já foi substituída
             guard !Task.isCancelled else { return }
             stations = result
