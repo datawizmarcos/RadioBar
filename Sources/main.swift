@@ -185,6 +185,7 @@ struct ContentView: View {
     @State private var worldwide = false
     @State private var loading = false
     @State private var loadError: String?
+    @State private var retry = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -207,7 +208,12 @@ struct ContentView: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
         }
         .frame(width: 360, height: 560)
-        .task { await reload() }
+        .task(id: "\(query)|\(state)|\(genre)|\(worldwide)|\(retry)") {
+            // Espera o usuário parar de digitar antes de buscar
+            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(400)) }
+            guard !Task.isCancelled else { return }
+            await reload()
+        }
     }
 
     var filters: some View {
@@ -216,9 +222,8 @@ struct ContentView: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Buscar rádio pelo nome…", text: $query)
                     .textFieldStyle(.plain)
-                    .onSubmit { Task { await reload() } }
                 if !query.isEmpty {
-                    Button { query = ""; Task { await reload() } } label: {
+                    Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }.buttonStyle(.plain)
                 }
@@ -233,13 +238,10 @@ struct ContentView: View {
                 }.labelsHidden()
             }
             .disabled(!query.isEmpty)
-            .onChange(of: state) { Task { await reload() } }
-            .onChange(of: genre) { Task { await reload() } }
             if !query.isEmpty {
                 Toggle("Buscar no mundo todo", isOn: $worldwide)
                     .toggleStyle(.checkbox).font(.caption)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .onChange(of: worldwide) { Task { await reload() } }
             }
         }
         .padding(.horizontal, 10).padding(.bottom, 8)
@@ -257,7 +259,7 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 8) {
                 Text(loadError).foregroundStyle(.secondary)
-                Button("Tentar de novo") { Task { await reload() } }
+                Button("Tentar de novo") { retry += 1 }
             }
             Spacer()
         } else if items.isEmpty {
@@ -281,10 +283,14 @@ struct ContentView: View {
         defer { loading = false }
         do {
             let q = query.trimmingCharacters(in: .whitespaces)
-            stations = q.isEmpty
+            let result = q.isEmpty
                 ? try await RadioAPI.top(state: state, tag: genre)
                 : try await RadioAPI.search(q, brazilOnly: !worldwide)
+            // Descarta resposta atrasada de uma busca que já foi substituída
+            guard !Task.isCancelled else { return }
+            stations = result
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             loadError = "Sem conexão com o diretório de rádios."
         }
     }
@@ -377,7 +383,8 @@ struct NowPlayingBar: View {
             }
             .buttonStyle(.plain)
             .disabled(player.current == nil)
-            .keyboardShortcut(.space, modifiers: [])
+            .keyboardShortcut("p", modifiers: .command)
+            .help("Tocar / parar (⌘P)")
         }
         .padding(12)
     }
